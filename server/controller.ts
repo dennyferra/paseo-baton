@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import path, { dirname } from "node:path";
 import { promisify } from "node:util";
 import type { BatonEntry, BatonRowData, BatonState, BatonSettings, ContextUsageReading, HandoffInfo } from "../shared/baton";
-import { handoffRowId, handoffRowKey, thresholdRowId } from "./row-ids";
+import { handoffRowId, handoffRowKey, revisionItemId, thresholdRowId } from "./row-ids";
 import {
   batonRowSchema,
   batonSettingsSchema,
@@ -107,7 +107,7 @@ function idleDelayMs(settings: BatonSettings): number {
 
 const NO_HANDOFF_READY = "No handoff is ready for this agent yet.";
 
-/** A handoff row Baton wrote into an agent's timeline. `rowKey` is the row's key, so a later row updates it in place. */
+/** A handoff row Baton wrote into an agent's timeline. `rowKey` is the row's key, so a later row supersedes it. */
 type HandoffRow = { rowKey: number; data: BatonRowData };
 
 /** Where an agent runs: the three values an entry is built from together. */
@@ -161,6 +161,7 @@ export class BatonController {
   private workspaceDirCache = new Map<string, string | null>();
   private writerAgentIds = new Set<string>();
   private pathNotices = new Map<string, string>();
+  private lastRevision = 0;
   private writerByAgentId = new Map<string, string>();
   private housekeepingTimer: ReturnType<typeof setInterval> | null = null;
   private cleanupRun: Promise<number> | null = null;
@@ -270,7 +271,7 @@ export class BatonController {
     if (!reachesThreshold(usage, effectivePercent, fallbackTokens)) return;
     // The prompt is a threshold row with two actions until the user clicks one. No file is written and no agent is
     // opened here. The context counts as prompted only once the row is written; a failed write is retried next turn.
-    // A second write for the same agent replaces the row in place, so an overlap cannot show two prompts.
+    // A second write for the same agent supersedes the earlier revision, so an overlap cannot show two prompts.
     if (await this.writeThresholdRow(agent.id)) this.contextState.markThresholdFired(agent.id);
   }
 
@@ -313,13 +314,7 @@ export class BatonController {
     if (!paseo) return false;
     const usedPercent = this.contextState.lastPercent(agentId) ?? 0;
     try {
-      await paseo.agents.ref(agentId).timeline.append({
-        type: "plugin",
-        id: thresholdRowId(agentId),
-        kind: BATON_ROW_KIND,
-        version: 1,
-        data: { agentId, usedPercent, savedAt: this.now(), ...fields },
-      });
+      await this.appendRevision(paseo, thresholdRowId(agentId), { agentId, usedPercent, savedAt: this.now(), ...fields });
       return true;
     } catch (error: unknown) {
       this.log(`Writing threshold row for ${agentId} failed: ${String(error)}`);
@@ -973,7 +968,7 @@ export class BatonController {
       const entry = this.entries.get(agentId);
       if (!entry) continue;
       if (action.kind === "keepDone" || action.kind === "recoverDone") {
-        if (entry.path) {
+        if (entry.path && !(await this.hasCurrentRow(paseo, entry))) {
           await this.appendRow(paseo, agentId, {
             agentId,
             path: entry.path,
@@ -1426,8 +1421,8 @@ export class BatonController {
     agentId: string,
     data: BatonRowData,
   ): Promise<void> {
-    // One row per handoff: idleSince is stable for the entry's life, so continuing updates the row in
-    // place, while a later handoff for the same agent gets its own row instead of reusing the old one.
+    // One row per handoff: idleSince is stable for the entry's life, so continuing supersedes the
+    // earlier revision, while a later handoff for the same agent gets its own row instead of reusing the old one.
     const entry = this.entries.get(agentId);
     const rowKey = entry?.idleSince ?? 0;
     // Facts the entry already holds stay on the row, even when this write does not restate them.
@@ -1439,15 +1434,34 @@ export class BatonController {
     const notice = this.takeNotice(agentId);
     const row: BatonRowData = { ...data, ...carried, ...(notice ? { notice } : {}) };
     try {
-      await paseo.agents.ref(agentId).timeline.append({
-        type: "plugin",
-        id: handoffRowId(agentId, rowKey),
-        kind: BATON_ROW_KIND,
-        version: 1,
-        data: row,
-      });
+      await this.appendRevision(paseo, handoffRowId(agentId, rowKey), row);
     } catch (error: unknown) {
       this.log(`Appending baton row for ${agentId} failed: ${String(error)}`);
+    }
+  }
+
+  /** Appends the next revision of a logical row under an id of its own. */
+  private async appendRevision(paseo: PaseoApi, rowId: string, data: BatonRowData): Promise<void> {
+    // Time-based so revisions stay ordered across restarts, and strictly increasing within one millisecond.
+    this.lastRevision = Math.max(this.now(), this.lastRevision + 1);
+    await paseo.agents.ref(data.agentId).timeline.append({
+      type: "plugin",
+      id: revisionItemId(rowId, this.lastRevision),
+      kind: BATON_ROW_KIND,
+      version: 1,
+      data: { ...data, rowId, revision: this.lastRevision },
+    });
+  }
+
+  /** True when the timeline already shows the entry's handoff row as the entry has it. */
+  private async hasCurrentRow(paseo: PaseoApi, entry: BatonEntry): Promise<boolean> {
+    if (!entry.path) return false;
+    try {
+      const row = await this.findHandoffRow(paseo, entry.agentId, entry.path);
+      return row?.rowKey === entry.idleSince && row.data.continuedAgentId === entry.continuedAgentId;
+    } catch (error: unknown) {
+      this.log(`Reading the handoff row for ${entry.agentId} failed: ${String(error)}`);
+      return false;
     }
   }
 

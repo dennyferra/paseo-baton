@@ -1,8 +1,9 @@
 import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { z } from "zod";
 import { batonRowSchema } from "../shared/baton";
+import { markAwaitingContinue, takeAwaitingContinue, useSupersededRow } from "./row-revisions";
 
 type BatonRowData = z.output<typeof batonRowSchema>;
 
@@ -33,25 +34,25 @@ export function BatonRow({ item, theme, layout }: PluginTimelineItemProps<BatonR
   const [archiving, setArchiving] = useState(false);
   const [continuing, setContinuing] = useState(false);
   const [creating, setCreating] = useState<null | "create" | "continue">(null);
-  // Set by this row's own "Create and continue". The new agent opens when the row reports it, and only then, so a
-  // row that is merely re-read later does not open anything.
-  const awaitingContinue = useRef(false);
+  const superseded = useSupersededRow(data);
+  // The new agent opens when a row reports it after a "Create and continue" click, and only then, so a row that is
+  // merely re-read later does not open anything.
   useEffect(() => {
-    if (!awaitingContinue.current || !data.continuedAgentId) return;
-    awaitingContinue.current = false;
+    const target = takeAwaitingContinue(data);
+    if (!target) return;
     const open = actions.openAgent;
-    if (open) void open(data.continuedAgentId).catch(logFailure("opening the continued agent"));
-  }, [data.continuedAgentId]);
+    if (open) void open(target).catch(logFailure("opening the continued agent"));
+  }, [data.agentId, data.continuedAgentId]);
   // "Create handoff" and "Create and continue" share this. The button shows its phase until the write finishes.
   function runCreate(continueAfter: boolean): void {
     const create = actions.createThresholdHandoff;
     if (!create || creating !== null) return;
     setCreating(continueAfter ? "continue" : "create");
-    awaitingContinue.current = continueAfter;
+    markAwaitingContinue(data.agentId, continueAfter);
     void create(data.agentId, continueAfter)
       .then(() => setCreating(null))
       .catch((error: unknown) => {
-        awaitingContinue.current = false;
+        markAwaitingContinue(data.agentId, false);
         setCreating(null);
         logFailure(continueAfter ? "create and continue" : "create handoff")(error);
       });
@@ -92,6 +93,8 @@ export function BatonRow({ item, theme, layout }: PluginTimelineItemProps<BatonR
     }),
     [theme, layout.compact],
   );
+
+  if (superseded) return null;
 
   return (
     <View style={styles.card}>

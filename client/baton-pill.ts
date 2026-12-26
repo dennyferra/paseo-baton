@@ -12,6 +12,7 @@ import {
   wakeRpc,
 } from "../shared/baton";
 import type { ContextUsageReading } from "../shared/baton";
+import { noteRowRevision, takeAwaitingContinue } from "./row-revisions";
 
 export interface BatonHandoffInfo {
   agentId: string;
@@ -330,6 +331,13 @@ export function createBatonPills({ client }: BatonPillsDeps): BatonPillsHandle {
         const item = stream.event.item;
         if (item.type !== "plugin" || item.kind !== BATON_ROW_KIND) return;
         const parsed = batonRowSchema.safeParse(item.data);
+        if (parsed.success) {
+          noteRowRevision(parsed.data);
+          const continuedAgentId = takeAwaitingContinue(parsed.data);
+          if (continuedAgentId) {
+            client.openScreen({ screenId: OPEN_AGENT_SCREEN_ID, params: { agentId: continuedAgentId } });
+          }
+        }
         // A threshold prompt has no path: there is no handoff file to show or continue yet.
         if (!parsed.success || parsed.data.path === undefined) return;
         registerPill({

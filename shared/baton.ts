@@ -170,6 +170,10 @@ export const batonRowSchema = z.object({
   requested: z.boolean().optional(),
   /** Set on the threshold row once a handoff was saved for its context. The row then offers no buttons. */
   saved: z.boolean().optional(),
+  /** The logical row this item is a revision of. Absent on rows written by older releases. */
+  rowId: z.string().optional(),
+  /** Orders the revisions of one logical row. Only the newest is shown. */
+  revision: z.number().optional(),
 });
 export type BatonRowData = z.infer<typeof batonRowSchema>;
 

@@ -170,6 +170,9 @@ Server code must not import client code, and the reverse.
 
 - Paseo gives plugins no way to open a file in the host's own file tab, so Baton shows the handoff in
   its own screen, rendered with Paseo's Markdown component.
+- Paseo slows down badly when a plugin replaces a chat row in place, so Baton adds a new row for each change and
+  hides the older ones. Chats already affected by releases up to 0.4.0 stay slow until Paseo fixes
+  [getpaseo/paseo#12909](https://github.com/getpaseo/paseo/issues/12909).
 - Chat rows can't be removed, so the "Handoff saved" row stays after a handoff is cleaned up and its
   link then reports the file missing.
 - The Baton chip's state refreshes when an agent's status changes, so a menu left open can be stale

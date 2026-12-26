@@ -140,7 +140,7 @@ in default app" button hands the file to your operating system's opener.
 ## Capabilities and limits
 
 Entries persist in JSON files under the daemon home, so a daemon restart recovers pending handoffs,
-skips expired ones, re-appends chat rows for saved handoffs, and keeps per-agent threshold
+skips expired ones, re-appends any missing chat rows for saved handoffs, and keeps per-agent threshold
 overrides and last reported percentages. A handoff is written at most once
 per idle period. Subagent tool calls are not handed off because they are provider child sessions
 rather than agents. Done entries are pruned when the agent is archived or after 7 days, and the chat rows still open and continue those handoffs. Chat rows

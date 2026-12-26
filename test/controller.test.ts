@@ -57,6 +57,11 @@ function settings(overrides: Partial<BatonSettings> = {}) {
   };
 }
 
+/** The logical row a written item is a revision of. */
+function rowIdOf(item: Record<string, unknown>): string | undefined {
+  return (item.data as { rowId?: string } | undefined)?.rowId;
+}
+
 function stubPaseo(opts: {
   createId?: string;
   history?: Record<string, unknown[]>;
@@ -698,6 +703,79 @@ describe("BatonController", () => {
     await controller.dispose();
   });
 
+  describe("row revisions", () => {
+    it("never writes a timeline id twice, even within one millisecond", async () => {
+      const controller = makeController(memoryIo({ [HANDOFF_PATH]: "# Task\n\nFix the bug." }));
+      const history = { "agent-a": [{ type: "plugin", id: "baton:agent-a:500", kind: "baton-ready", version: 1, data: { agentId: "agent-a", path: HANDOFF_PATH } }] };
+      const { paseo, appended } = stubPaseo({ history });
+      await controller.continue({ agentId: "agent-a", path: HANDOFF_PATH }, paseo as never);
+      await controller.continue({ agentId: "agent-a", path: HANDOFF_PATH }, paseo as never);
+      expect(appended).toHaveLength(2);
+      expect(new Set(appended.map((item) => item.id)).size).toBe(2);
+      expect(appended.map(rowIdOf)).toEqual(["baton:agent-a:500", "baton:agent-a:500"]);
+      const revisions = appended.map((item) => (item.data as { revision: number }).revision);
+      expect(revisions[1]).toBeGreaterThan(revisions[0]);
+      await controller.dispose();
+    });
+
+    it("skips re-appending on recovery when the timeline already holds the current row (revised or legacy)", async () => {
+      for (const existing of [
+        {
+          type: "plugin",
+          id: `baton:agent-a:${NOW}:42`,
+          kind: "baton-ready",
+          version: 1,
+          data: { agentId: "agent-a", path: HANDOFF_PATH, rowId: `baton:agent-a:${NOW}`, revision: 42 },
+        },
+        {
+          type: "plugin",
+          id: `baton:agent-a:${NOW}`,
+          kind: "baton-ready",
+          version: 1,
+          data: { agentId: "agent-a", path: HANDOFF_PATH },
+        },
+      ]) {
+        const controller = makeController(
+          memoryIo({
+            [STATE_FILE]: JSON.stringify({ "agent-a": doneEntry() }),
+            [HANDOFF_PATH]: "# Task\n\nFix the bug.",
+          }),
+        );
+        const { paseo, appended } = stubPaseo({ history: { "agent-a": [existing] } });
+        await controller.wake(paseo as never, ["wks-a"]);
+        expect(appended).toHaveLength(0);
+        await controller.dispose();
+      }
+    });
+
+    it("appends a new revision on recovery when the row is missing or lacks continuedAgentId", async () => {
+      const stale = {
+        type: "plugin",
+        id: `baton:agent-a:${NOW}:42`,
+        kind: "baton-ready",
+        version: 1,
+        data: { agentId: "agent-a", path: HANDOFF_PATH, rowId: `baton:agent-a:${NOW}`, revision: 42 },
+      };
+      const histories: Record<string, unknown[]>[] = [{}, { "agent-a": [stale] }];
+      for (const history of histories) {
+        const controller = makeController(
+          memoryIo({
+            [STATE_FILE]: JSON.stringify({
+              "agent-a": { ...doneEntry(), continuedAgentId: "agent-continued" },
+            }),
+            [HANDOFF_PATH]: "# Task\n\nFix the bug.",
+          }),
+        );
+        const { paseo, appended } = stubPaseo({ history });
+        await controller.wake(paseo as never, ["wks-a"]);
+        expect(appended).toHaveLength(1);
+        expect(rowIdOf(appended[0])).toBe(`baton:agent-a:${NOW}`);
+        expect((appended[0].data as { continuedAgentId?: string }).continuedAgentId).toBe("agent-continued");
+        await controller.dispose();
+      }
+    });
+  });
+
   describe("handoffs named by the agent's own timeline", () => {
     const OLD_PATH = "/old/place/.paseo/handoffs/agent-a.md";
 
@@ -761,7 +839,9 @@ describe("BatonController", () => {
       const result = await controller.continue({ agentId: "agent-a", path: OLD_PATH }, paseo as never);
       expect(result.agentId).toBe("agent-continued");
       expect(created).toHaveLength(1);
-      expect(appended[0]).toMatchObject({ id: "baton:agent-a:500", kind: "baton-ready" });
+      expect(appended[0]).toMatchObject({ kind: "baton-ready" });
+      expect(rowIdOf(appended[0])).toBe("baton:agent-a:500");
+      expect(appended[0].id).not.toBe("baton:agent-a:500");
       expect((appended[0].data as { continuedAgentId?: string }).continuedAgentId).toBe("agent-continued");
       await controller.dispose();
       const state = await batonStateSchema.parseAsync(JSON.parse(io.files.get(STATE_FILE) ?? "{}"));
@@ -1672,7 +1752,7 @@ describe("context threshold check", () => {
 
   /** The data of the agent's most recent threshold row. */
   function lastThresholdRow(stub: { appended: Array<Record<string, unknown>> }): { requested?: boolean } {
-    const rows = stub.appended.filter((item) => item.id === "baton-threshold:agent-a");
+    const rows = stub.appended.filter((item) => rowIdOf(item) === "baton-threshold:agent-a");
     return (rows[rows.length - 1]?.data ?? {}) as { requested?: boolean };
   }
 
@@ -1680,7 +1760,7 @@ describe("context threshold check", () => {
   /** Threshold prompt rows the agent's timeline received: rows with no requested, saved, or continued field. */
   function promptCount(stub: { appended: Array<Record<string, unknown>> }, agentId = "agent-a"): number {
     return stub.appended.filter((item) => {
-      if (item.id !== `baton-threshold:${agentId}`) return false;
+      if (rowIdOf(item) !== `baton-threshold:${agentId}`) return false;
       const data = (item.data ?? {}) as { requested?: boolean; saved?: boolean; continuedAgentId?: string };
       return data.requested === undefined && data.saved === undefined && data.continuedAgentId === undefined;
     }).length;
@@ -1796,7 +1876,7 @@ describe("context threshold check", () => {
       // The writer's own "Handoff saved" row may follow; a threshold prompt is the one that is neither handled nor new.
       const prompts = stub.appended
         .slice(before)
-        .filter((item) => item.id === "baton-threshold:agent-a" && (item.data as { requested?: boolean }).requested !== true);
+        .filter((item) => rowIdOf(item) === "baton-threshold:agent-a" && (item.data as { requested?: boolean }).requested !== true);
       expect(prompts).toHaveLength(0);
       await controller.dispose();
     } finally {
@@ -1812,7 +1892,7 @@ describe("context threshold check", () => {
       const stub = stubPaseo({ usage: above });
       await writtenByFallback(controller, "agent-a", stub.paseo, true);
       const links = stub.appended.filter(
-        (item) => item.id === "baton-threshold:agent-a" && (item.data as { continuedAgentId?: string }).continuedAgentId !== undefined,
+        (item) => rowIdOf(item) === "baton-threshold:agent-a" && (item.data as { continuedAgentId?: string }).continuedAgentId !== undefined,
       );
       expect(links).toHaveLength(1);
       expect(links[0].data).toMatchObject({ continuedAgentId: "agent-continued", requested: true, saved: true });
@@ -1836,7 +1916,7 @@ describe("context threshold check", () => {
       await controller.checkThreshold(parent as never, stub.paseo as never);
       expect(promptCount(stub)).toBe(1);
       await writtenByFallback(controller, "agent-a", stub.paseo, false);
-      const rows = stub.appended.filter((item) => item.id === "baton-threshold:agent-a");
+      const rows = stub.appended.filter((item) => rowIdOf(item) === "baton-threshold:agent-a");
       const latest = rows[rows.length - 1].data as { saved?: boolean; requested?: boolean };
       expect(latest.saved).toBe(true);
       expect(latest.requested).not.toBe(true);
